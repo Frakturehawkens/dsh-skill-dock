@@ -1,0 +1,7 @@
+# dsh-skill-dock: one Host row owning the per-session active-set gate, the
+# context injection/unload engine and the /api/skill-dock/* routes. The browser
+# half is discovered through the package's dsh.client declaration and needs no
+# row of its own.
+- insert:
+    - id: skill-dock
+      name: '@local/dsh-skill-dock'

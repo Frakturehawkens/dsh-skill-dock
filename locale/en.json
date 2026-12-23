@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Skill dock",
+    "description": "Per-session skill dock under the composer: toggle a skill on to load its full instructions into the active context, off to unload them again. Ships bundled with its own skill loader, so skills start disabled for each session."
+  }
+}
