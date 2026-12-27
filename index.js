@@ -14,11 +14,13 @@
 // bundles cannot rely on resolving the application's runtime packages, and
 // every capability needed is reachable as an injected Cordis service.
 import { homedir } from 'node:os';
+import { unwatchFile, watchFile } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SkillDockStore, SKILL_NAME, removeSessionNames, setActive, statePath } from './src/host/state.js';
 import { buildInjectionMessage, locatedResourceBase } from './src/host/messages.js';
 import { applyRemovals, planForSession } from './src/host/engine.js';
 import { wrapRegistry } from './src/host/gate.js';
+import { isUsableForLookup, lookupForAgent } from './src/host/lookup.js';
 
 /** Cordis plugin id, also the loader row id in cordis.patch.yml. */
 const name = 'skill-dock';
@@ -39,6 +41,23 @@ function isKebabSkillName(value) {
   return typeof value === 'string' && value.length <= 200 && SKILL_NAME.test(value) === true;
 }
 
+/**
+ * Follow external edits to the persisted state. Node's stat polling watches an
+ * absent path and survives atomic tmp+rename replacement; Cordis 4.3 no longer
+ * provides ctx.watch(). Cleanup always runs through the plugin effect.
+ */
+function observeStateFile(ctx, file, store, warn) {
+  const onStateFile = () => {
+    void store.reload().catch((error) => {
+      warn(`skill-dock: state reload failed: ${String(error?.message ?? error)}`);
+    });
+  };
+  ctx.effect(() => {
+    watchFile(file, { persistent: false, interval: 1000 }, onStateFile);
+    return () => unwatchFile(file, onStateFile);
+  }, 'skill-dock: state watcher');
+}
+
 function apply(ctx) {
   const logger = ctx.logger ?? {};
   const warn = (message) => {
@@ -53,11 +72,7 @@ function apply(ctx) {
   const file = statePath(home);
   const store = new SkillDockStore(file, { warn });
   void store.ensureLoaded();
-  try {
-    ctx.watch(file, () => {
-      void store.reload();
-    });
-  } catch {}
+  observeStateFile(ctx, file, store, warn);
 
   // ---------- gate: scoped views see only the session's enabled names ----------
   const gateSetForScope = (scope) => {
@@ -93,9 +108,24 @@ function apply(ctx) {
    */
   const sessionContextOf = async (sessionId) => {
     const live = sessionId === undefined ? undefined : ctx.agents.get(sessionId);
-    if (live !== undefined) return { cwd: await ctx.workingDirectory.ensure(live), scope: live, live, lease: undefined };
+    if (live !== undefined) {
+      const lookup = await lookupForAgent(live, undefined, {
+        workingDirectory: ctx.workingDirectory,
+        execHostPolicy: ctx.get('execHostPolicy'),
+      });
+      return {
+        cwd: lookup.cwd,
+        scope: live,
+        host: lookup.host,
+        hostIsOnlyMachine: lookup.hostIsOnlyMachine === true,
+        switchable: lookup.switchable === true,
+        live,
+        lease: undefined,
+      };
+    }
     let cwd;
     let agentPreset;
+    let host;
     if (sessionId !== undefined) {
       let observation;
       try {
@@ -106,8 +136,14 @@ function apply(ctx) {
       if (observation !== undefined) {
         try {
           if (observation?.projections !== undefined) {
-            cwd = observation.projections.values?.workingDirectory ?? observation.header?.cwd ?? ctx.workingDirectory.defaultDirectory;
-            agentPreset = observation.projections.values?.agentPreset ?? undefined;
+            const values = observation.projections.values;
+            const hostDirectory = values?.workingDirectoryHost;
+            if (typeof hostDirectory?.id === 'string' && hostDirectory.id !== ''
+              && typeof hostDirectory?.cwd === 'string' && hostDirectory.cwd !== '') {
+              host = hostDirectory;
+            }
+            cwd = host?.cwd ?? values?.workingDirectory ?? observation.header?.cwd ?? ctx.workingDirectory.defaultDirectory;
+            agentPreset = values?.agentPreset ?? undefined;
           }
         } finally {
           await disposeHeld(observation);
@@ -133,7 +169,17 @@ function apply(ctx) {
       scope = fallback.scope;
       if (lease === undefined) lease = fallback.lease;
     }
-    return { cwd, scope, live: undefined, lease };
+    // A cold session has no live Session for canSwitchHosts(); keep both host
+    // and local roots visible in the picker and let pre-step enforce the live policy.
+    return {
+      cwd,
+      scope,
+      host: host?.id,
+      hostIsOnlyMachine: false,
+      switchable: false,
+      live: undefined,
+      lease,
+    };
   };
 
   /**
@@ -148,6 +194,10 @@ function apply(ctx) {
     const target = sessionContext.live !== undefined ? presets?.serviceFor?.(sessionContext.live, 'skills') ?? registry : registry;
     const options = { cwd: sessionContext.cwd };
     if (sessionContext.scope !== undefined) options.scope = sessionContext.scope;
+    if (typeof sessionContext.host === 'string' && sessionContext.host !== '') {
+      options.host = sessionContext.host;
+      options.hostIsOnlyMachine = sessionContext.hostIsOnlyMachine === true;
+    }
     const snapshotMethod = wrapped?.originals?.snapshot ?? registry.snapshot;
     let snapshot;
     try {
@@ -157,11 +207,18 @@ function apply(ctx) {
       snapshot = { skills: [], complete: false };
     }
     const listed = Array.isArray(snapshot?.skills) === true ? snapshot.skills : [];
+    const lookup = {
+      host: sessionContext.host,
+      hostIsOnlyMachine: sessionContext.hostIsOnlyMachine === true,
+    };
     const skills = [];
+    const knownNames = new Set();
     const seen = new Set();
     for (const skill of listed) {
       if (skill === null || typeof skill !== 'object') continue;
       if (isKebabSkillName(skill.name) !== true) continue;
+      knownNames.add(skill.name);
+      if (isUsableForLookup(lookup, skill) !== true) continue;
       if (seen.has(skill.name) === true) continue;
       seen.add(skill.name);
       const modelInvocable = skill.invocation?.modelInvocable !== false;
@@ -180,7 +237,7 @@ function apply(ctx) {
       });
     }
     skills.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    return { skills, complete: snapshot?.complete !== false };
+    return { skills, knownNames, complete: snapshot?.complete !== false };
   };
 
   /** Build the fresh picker snapshot returned by both API routes. */
@@ -203,17 +260,16 @@ function apply(ctx) {
     const sessionId = agent.session.id;
     const names = store.state.sessions[sessionId];
     if (Array.isArray(names) !== true || names.length === 0) return { names: new Set(), definitions: new Map(), lookup: undefined };
-    const lookup = await (async () => {
-      const host = ctx.workingDirectory.host(agent.session);
-      return host === undefined
-        ? { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
-        : { cwd: host.cwd, host: host.id, signal, scope: agent };
-    })();
+    const lookup = await lookupForAgent(agent, signal, {
+      workingDirectory: ctx.workingDirectory,
+      execHostPolicy: ctx.get('execHostPolicy'),
+    });
     const snapshot = await ctx.skills.snapshot(lookup);
     const definitions = new Map();
     const listed = Array.isArray(snapshot?.skills) === true ? snapshot.skills : [];
     for (const skill of listed) {
       if (skill === null || typeof skill !== 'object' || isKebabSkillName(skill.name) !== true) continue;
+      if (isUsableForLookup(lookup, skill) !== true) continue;
       if (skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false) continue;
       definitions.set(skill.name, skill);
     }
@@ -225,6 +281,7 @@ function apply(ctx) {
         try {
           const skill = await ctx.skills.get(name, lookup);
           if (skill === undefined) continue;
+          if (isUsableForLookup(lookup, skill) !== true) continue;
           if (skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false) continue;
           definitions.set(name, skill);
         } catch {}
@@ -251,9 +308,9 @@ function apply(ctx) {
     // absent from the surface when this step's request is derived.
     if (effective !== undefined) {
       try {
-        const plan = planForSession(session, effective.names);
+        const plan = await planForSession(session, effective.names);
         if (plan.removals.length > 0) {
-          const applied = applyRemovals(session, plan.removals);
+          const applied = await applyRemovals(session, plan.removals);
           if (applied.length > 0) info(`skill-dock: unloaded ${[...new Set(applied.map((item) => item.name))].join(', ')} for ${session.id}`);
         }
       } catch (error) {
@@ -267,7 +324,7 @@ function apply(ctx) {
 
     let missing;
     try {
-      missing = planForSession(session, effective.names).missing;
+      missing = (await planForSession(session, effective.names)).missing;
     } catch (error) {
       warn(`skill-dock: reconcile planning failed for ${session.id}: ${String(error?.message ?? error)}`);
       return decision;
@@ -286,11 +343,12 @@ function apply(ctx) {
         }
       }
       if (skill === undefined || typeof skill.content !== 'string') continue;
+      if (isUsableForLookup(effective.lookup, skill) !== true) continue;
       if (skill.invocation?.modelInvocable === false && skill.invocation?.userInvocable === false) continue;
       try {
         const located = {
           ...skill,
-          resourceBase: locatedResourceBase(skill.resourceBase, ctx.get('toolExecHosts')),
+          resourceBase: locatedResourceBase(skill.resourceBase, effective.lookup, ctx.get('execHostPolicy')),
         };
         messages.push(buildInjectionMessage(located));
       } catch (error) {
@@ -326,8 +384,15 @@ function apply(ctx) {
     const sessionContext = await sessionContextOf(sessionId);
     try {
       const universe = await universeOf(sessionContext);
-      if (universe.complete === true) {
-        const known = new Set(universe.skills.map((skill) => skill.name));
+      // Only a live single-local-host catalog covers every accessible skill.
+      // Host-scoped, switchable, and cold snapshots miss other machines, so
+      // pruning from them would drop valid choices when the host changes.
+      const mayPrune = sessionContext.live !== undefined
+        && sessionContext.host === undefined
+        && sessionContext.hostIsOnlyMachine !== true
+        && sessionContext.switchable !== true;
+      if (universe.complete === true && mayPrune) {
+        const known = universe.knownNames;
         const record = store.state.sessions[sessionId];
         const dead = (Array.isArray(record) === true ? record : []).filter((skillName) => known.has(skillName) !== true);
         if (dead.length > 0) {

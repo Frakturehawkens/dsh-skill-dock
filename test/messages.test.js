@@ -48,12 +48,15 @@ test('renderSkillContent escapes attribute values', () => {
   assert.equal(text.startsWith('<skill_content name="a&amp;b&quot;&lt;c">'), true);
 });
 
-test('locatedResourceBase follows the official host rule', () => {
-  assert.equal(locatedResourceBase(undefined, undefined), undefined);
-  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a', host: 'h' }, undefined), { kind: 'directory', path: '/a' });
-  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a' }, { allowHostSwitch: true, localAlias: 'local' }), { kind: 'directory', path: '/a', host: 'local' });
-  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a', host: 'h' }, { allowHostSwitch: true }), { kind: 'directory', path: '/a', host: 'h' });
-  assert.deepEqual(locatedResourceBase({ kind: 'url', url: 'u' }, undefined), { kind: 'url', url: 'u' });
+test('locatedResourceBase follows the official execHostPolicy host rule', () => {
+  const policy = { localAlias: 'local' };
+  assert.equal(locatedResourceBase(undefined, undefined, undefined), undefined);
+  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a', host: 'h' }, { switchable: false }, policy), { kind: 'directory', path: '/a' });
+  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a' }, { switchable: true }, policy), { kind: 'directory', path: '/a', host: 'local' });
+  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a', host: 'h' }, { switchable: true }, policy), { kind: 'directory', path: '/a', host: 'h' });
+  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a' }, { switchable: true }, undefined), { kind: 'directory', path: '/a' });
+  assert.deepEqual(locatedResourceBase({ kind: 'directory', path: '/a' }, undefined, policy), { kind: 'directory', path: '/a' });
+  assert.deepEqual(locatedResourceBase({ kind: 'url', url: 'u' }, { switchable: true }, policy), { kind: 'url', url: 'u' });
 });
 
 test('injection message carries marker, full content and skill-invocation source', () => {

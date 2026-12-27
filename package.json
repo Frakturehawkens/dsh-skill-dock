@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-skill-dock",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Per-session skill dock for DeepSeek Harness: a compact composer control that loads a skill's full instructions into the active context and unloads them again.",
   "keywords": [
@@ -12,8 +12,8 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.19.0",
-    "dsh": "^0.3.0-rc.5"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

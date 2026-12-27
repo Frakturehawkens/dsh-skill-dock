@@ -66,7 +66,7 @@ kind: "plugin-bundle"
 Только через Plugin Manager (профиль `desktop`):
 
 ```text
-plugin_manager action:"install_bundle" target:"D:\DSH Workspace\pluginskillbar\plugins\dsh-skill-dock"
+plugin_manager action:"install_bundle" target:"<путь к репозиторию>\plugins\dsh-skill-dock"
 ```
 
 Затем перекомпонуйте/перезапустите профиль, если `application` не `applied`.
@@ -76,6 +76,27 @@ plugin_manager action:"install_bundle" target:"D:\DSH Workspace\pluginskillbar\p
 
 Удаление: `plugin_manager action:"remove_bundle" target:"@local/dsh-skill-dock"`
 и при желании удалить `$DSH_HOME/skill-dock/state.json`.
+
+## Совместимость
+
+- Версия плагина: `0.2.0` (2026-12-27).
+- DSH: `0.4.0-rc.1` и новее в ветке 0.4.x (`engines.dsh: "^0.4.0-rc.1"`).
+- Node.js: `^24.22.3 || >=26.13.1` (требование DSH 0.4.0-rc.1).
+- Cordis: `4.3.0`.
+
+Изменения 0.2.0:
+
+- lookup скиллов использует `execHostPolicy.canSwitchHosts()`, `hostIsOnlyMachine`
+  и `localAlias` вместо удалённых `toolExecHosts`/`allowHostSwitch`: при
+  `canSwitchHosts() === false` и заданном `host` недоступные на нём скиллы
+  скрываются, а `localAlias` подставляется только при `switchable === true`;
+- события сессии читаются через `session.readEvents()` вместо устаревшего
+  `session.eventAt()`; движок сверки стал асинхронным;
+- внешние изменения `state.json` отслеживаются через `node:fs.watchFile` с
+  очисткой в `ctx.effect` (отсутствующий в Cordis 4.3 `ctx.watch` удалён);
+- HTTP API `/api/skill-dock/*` и формат состояния не изменились; в сессиях с
+  выбранным `host` и `canSwitchHosts() === false` недоступные на этом хосте
+  скиллы теперь скрываются (как в официальном `skill`-туле).
 
 ## Состояние и API
 
@@ -87,6 +108,9 @@ plugin_manager action:"install_bundle" target:"D:\DSH Workspace\pluginskillbar\p
   предупреждение в лог. Лимит — 500 сессий (давно не трогавшиеся вытесняются),
   500 имён на сессию; имена валидируются как kebab-case.
 - Состояние переживает reload страницы и рестарт хоста; две сессии независимы.
+- Внешние изменения файла подхватываются опросом `fs.watchFile` (интервал 1 с);
+  `reload()` выполняется в той же очереди, что и записи. После удаления файла
+  состояние становится пустым (fail-closed).
 - API — только для владельца через `connection.fetch.register` (тот же
   аутентифицированный owner-only `/api`-канал, что у skill-gate):
   - `POST /api/skill-dock/state` `{ sessionId }` → `{ ok:true, value:{ sessionId, skills:[{name,description,source,provider,path?,modelInvocable,userInvocable,available,globallyDisabled,active}], activeCount, total } }`
@@ -132,6 +156,7 @@ node --test test/*.test.js
 | `src/host/gate.js` | обёртка `skills.list/snapshot/get` с per-session фильтром |
 | `src/host/messages.js` | `renderSkillContent`, маркеры, инъекция/заглушка, классификация |
 | `src/host/engine.js` | план сверки surface ↔ active set, применение замен |
+| `src/host/lookup.js` | `SkillLookupOptions` для агента, проверка `hostIsOnlyMachine` |
 | `client.js` | Browser: слот `conversation.input.left`, поповер, локали |
 
 ## Ограничения
@@ -143,3 +168,11 @@ node --test test/*.test.js
   показывается выключенным с замком.
 - Состояние хранится по `sessionId`; форки его не наследуют, а «новая сессия»
   начинается с пустого набора.
+- При выбранном удалённом execution host picker показывает скиллы, доступные на
+  этом хосте; включённые локально имена сохраняются в состоянии и не удаляются
+  как мёртвые. Очистка мёртвых имён выполняется только для живого каталога на
+  единственном локальном хосте; для холодных сессий и сессий с доступным
+  переключением хостов имена сохраняются.
+- У холодной сессии без живого `Session` нельзя вызвать `canSwitchHosts()`:
+  picker строит каталог с учётом выбранного хоста без `hostIsOnlyMachine`, а
+  точная фильтрация выполняется на следующем `agent/pre-step`.

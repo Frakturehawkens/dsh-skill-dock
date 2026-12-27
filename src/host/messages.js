@@ -86,15 +86,19 @@ export function renderSkillContent(skill) {
 
 /**
  * Project a resource base the way the official tool presents it: a directory
- * base names its host only while the model can switch execution hosts.
+ * base names its host only while the model can switch execution hosts and the
+ * execHostPolicy service is available.
  * @param {object | undefined} base - provider resource base.
- * @param {{ allowHostSwitch?: boolean, localAlias?: string } | undefined} toolExecHosts
+ * @param {{ switchable?: boolean } | undefined} lookup - SkillLookupOptions subset.
+ * @param {{ localAlias?: string } | undefined} execHostPolicy - live exec-host policy service.
  */
-export function locatedResourceBase(base, toolExecHosts) {
+export function locatedResourceBase(base, lookup, execHostPolicy) {
   if (base === undefined) return undefined;
   if (base.kind !== 'directory') return { ...base };
-  if (toolExecHosts?.allowHostSwitch !== true) return { kind: 'directory', path: base.path };
-  return { kind: 'directory', path: base.path, host: base.host ?? toolExecHosts.localAlias };
+  if (lookup?.switchable !== true || typeof execHostPolicy?.localAlias !== 'string') {
+    return { kind: 'directory', path: base.path };
+  }
+  return { kind: 'directory', path: base.path, host: base.host ?? execHostPolicy.localAlias };
 }
 
 /**

@@ -160,11 +160,15 @@ export class SkillDockStore {
     return this.state;
   }
 
-  /** Force a re-read, used by the file watcher for external edits. */
+  /** Force a serialized re-read, used by the file watcher for external edits. */
   async reload() {
-    this.#loaded = this.#read();
-    await this.#loaded;
-    return this.state;
+    await this.ensureLoaded();
+    // Run on the same queue as updates so a read can never commit an older
+    // disk snapshot after a newer update has already finished.
+    return this.#enqueue(async () => {
+      await this.#read();
+      return this.state;
+    });
   }
 
   async #read() {
@@ -198,13 +202,17 @@ export class SkillDockStore {
    */
   async update(mutator) {
     await this.ensureLoaded();
-    const run = async () => {
+    return this.#enqueue(async () => {
       const next = mutator(this.state);
       if (next === this.state) return this.state;
       await this.#persist(next);
       this.state = next;
       return next;
-    };
+    });
+  }
+
+  /** Append one task to the serialized state queue. */
+  #enqueue(run) {
     const result = this.#tail.then(run, run);
     this.#tail = result.then(() => undefined, () => undefined);
     return result;

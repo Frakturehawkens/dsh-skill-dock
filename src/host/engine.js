@@ -8,13 +8,14 @@ import { buildTombstoneMessage, classifyOwnedEvent } from './messages.js';
 /**
  * Owned injection/tombstone nodes currently visible on the session surface, in
  * model-visible order.
- * @param {{ surface: { nodes: readonly number[] }, eventAt: (seq: number) => object | undefined }} session
- * @returns {Array<{ seq: number, kind: 'injection' | 'tombstone', name: string }>}
+ * @param {{ seq: number, surface: { nodes: readonly number[] }, readEvents: () => Promise<readonly object[]> }} session
+ * @returns {Promise<Array<{ seq: number, kind: 'injection' | 'tombstone', name: string }>>}
  */
-export function visibleOwned(session) {
+export async function visibleOwned(session) {
+  const events = await session.readEvents();
   const owned = [];
   for (const seq of session.surface.nodes) {
-    const info = classifyOwnedEvent(session.eventAt(seq));
+    const info = classifyOwnedEvent(events[seq]);
     if (info !== undefined) owned.push({ seq, ...info });
   }
   return owned;
@@ -54,23 +55,25 @@ export function planReconcile(owned, activeNames) {
 }
 
 /** planReconcile against the live session surface. */
-export function planForSession(session, activeNames) {
-  return planReconcile(visibleOwned(session), activeNames);
+export async function planForSession(session, activeNames) {
+  return planReconcile(await visibleOwned(session), activeNames);
 }
 
 /**
  * Replace each removal's visible injection with our tombstone. A single-node
  * replace is the only surface mutation performed here; foreign nodes are never
  * part of the range. Stale entries (node disappeared meanwhile) are skipped.
- * @param {{ eventAt: Function, append: Function }} session
+ * @param {{ seq: number, readEvents: Function, append: Function }} session
  * @param {Array<{ seq: number, name: string }>} removals
- * @returns {Array<{ seq: number, name: string, replacementSeq: number }>} applied replacements.
+ * @returns {Promise<Array<{ seq: number, name: string, replacementSeq: number }>>} applied replacements.
  */
-export function applyRemovals(session, removals) {
+export async function applyRemovals(session, removals) {
+  const events = await session.readEvents();
   const applied = [];
   for (const item of removals) {
-    const info = classifyOwnedEvent(session.eventAt(item.seq));
+    const info = classifyOwnedEvent(events[item.seq]);
     if (info === undefined || info.kind !== 'injection' || info.name !== item.name) continue;
+    if (session.surface.nodes.includes(item.seq) !== true) continue;
     const replacement = session.append('user/message', buildTombstoneMessage(item.name), {
       surfaceOp: { op: 'replace', startSeq: item.seq, endSeq: item.seq },
       sourceEventSeqs: [item.seq],
